@@ -6,6 +6,8 @@ import asyncio
 import gc
 import json
 import logging
+import os
+import subprocess
 import sys
 import threading
 import time
@@ -2412,3 +2414,16 @@ def test_videotoolbox_probe_caches_ffmpeg_capabilities(monkeypatch):
         assert len(calls) == 1
     finally:
         probe_videotoolbox.cache_clear()
+
+
+@pytest.mark.parametrize(("preset", "expected"), [(None, "1"), ("0", "0")])
+def test_importing_keystone_opts_out_of_onnxruntime_telemetry(preset, expected):
+    """ORT_DISABLE_TELEMETRY must be set before onnxruntime loads; an explicit value wins."""
+    env = {k: v for k, v in os.environ.items() if k != "ORT_DISABLE_TELEMETRY"}
+    if preset is not None:
+        env["ORT_DISABLE_TELEMETRY"] = preset
+    out = subprocess.run(
+        [sys.executable, "-c", "import os, keystone; print(os.environ['ORT_DISABLE_TELEMETRY'])"],
+        env=env, capture_output=True, text=True, check=True,
+    )
+    assert out.stdout.strip() == expected
