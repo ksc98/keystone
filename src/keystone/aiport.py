@@ -288,6 +288,8 @@ ANALYZER_OVERFLOW_WARN_INTERVAL_S = 600.0
 SOURCE_SNAPSHOT_TIMEOUT_S = 8.0
 # The session has no read timeout and heartbeats start only after the upgrade, so bound the handshake.
 WS_HANDSHAKE_TIMEOUT_S = 30.0
+# Envelope statusCode the stock firmware sends for a function it doesn't implement.
+STATUS_NOT_IMPLEMENTED = 1
 # AI Port LPR runs at most this often per camera while a vehicle is visible.
 LPR_MIN_INTERVAL_S = 1.5
 LPR_MOTION_INTERVAL_S = 2.5
@@ -684,6 +686,8 @@ class AiPortService:
 
         self.connected = False
         self.authenticated = False
+        # Set per connection by paramAgreement's enableStatusCodes.
+        self._status_codes = False
         self.connections = 0
         self.last_error: str | None = None
         self.command_counts: dict[str, int] = {}
@@ -1379,6 +1383,7 @@ class AiPortService:
         *,
         response_expected: bool = False,
         in_response_to: int = 0,
+        status_code: int | None = None,
     ) -> int:
         ws = self._ws
         if ws is None or ws.closed:
@@ -1398,6 +1403,8 @@ class AiPortService:
             "inResponseTo": in_response_to,
             "timeStamp": ts_iso,
         }
+        if status_code is not None:
+            frame["statusCode"] = status_code
         try:
             await ws.send_str(json.dumps(frame, separators=(",", ":")))
         except (aiohttp.ClientError, ConnectionError, RuntimeError) as exc:
@@ -1432,6 +1439,7 @@ class AiPortService:
                     self._ws = ws
                     self.connected = True
                     self.authenticated = False
+                    self._status_codes = False
                     self.last_error = None
                     self.connections += 1
             if superseded:
@@ -1580,7 +1588,17 @@ class AiPortService:
                 LOG.exception("AI Port RPC %s failed: %s", fn, exc)
                 reply = {"status": "error", "description": str(exc)}
 
-            if resp_expected:
+            if reply is None:
+                # Stock firmware answers a function it doesn't implement with statusCode 1 when
+                # the session agreed to status codes, and stays silent otherwise.
+                if resp_expected and self._status_codes:
+                    await self._send_msg(
+                        fn,
+                        {"desc": "Not Implemented"},
+                        in_response_to=msg_id,
+                        status_code=STATUS_NOT_IMPLEMENTED,
+                    )
+            elif resp_expected:
                 await self._send_msg(fn, reply, response_expected=False, in_response_to=msg_id)
         finally:
             if fn == "factoryReset":
@@ -1608,7 +1626,8 @@ class AiPortService:
         payload: dict[str, Any],
         epoch: int | None = None,
         generation: int | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | None:
+        """Handle one controller RPC; ``None`` means the function is not implemented."""
         if epoch is None:
             epoch = self._state_epoch
         if generation is None:
@@ -1627,6 +1646,7 @@ class AiPortService:
                     self.store.save()
                     LOG.info("AI Port adoption confirmed by Protect paramAgreement!")
                 self.authenticated = True
+                self._status_codes = bool(payload.get("enableStatusCodes"))
             return {
                 "authToken": secrets.token_hex(16),
                 "features": self._features_payload(),
@@ -1787,11 +1807,27 @@ class AiPortService:
             "StopLogging",
             "SetTimezone",
             "ResetIspSettings",
+            # Also implemented by the stock firmware; Keystone acknowledges them.
+            "ubnt_avclient_time",
+            "ubnt_avclient_unmanage",
+            "StopService",
+            "OnvifDiscovery",
+            "OnvifDeviceData",
+            "GetUiStreamPoints",
+            "ChangeDeviceSettings",
+            "ChangeBrightnessSettings",
+            "ChangeInterfaceSettings",
+            "DisableLogging",
+            "ChangeSmartMotionSettings",
+            "ChangeClarityZones",
+            # Sent by Protect's Restart and Reset buttons; Keystone keeps acknowledging them.
+            "Reboot",
+            "ResetToDefaults",
         }:
             return payload
 
-        LOG.debug("AI Port acknowledging unhandled RPC %s", fn)
-        return payload
+        LOG.info("AI Port answering unknown RPC %s with Not Implemented", fn)
+        return None
 
     async def _factory_reset(self, generation: int | None = None) -> tuple[bool, bool]:
         """Forget the controller link and pairings so Protect can adopt the AI Port again.

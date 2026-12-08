@@ -1441,6 +1441,56 @@ async def test_aiport_send_msg_handles_closing_transport_and_terminate_process(t
     assert proc.returncode is not None
 
 
+class _RecordingWS:
+    closed = False
+
+    def __init__(self) -> None:
+        self.frames: list[dict[str, Any]] = []
+
+    async def send_str(self, data: str) -> None:
+        self.frames.append(json.loads(data))
+
+
+async def test_aiport_unknown_rpc_gets_stock_not_implemented_reply(tmp_path: Path):
+    """Unknown functions get the stock firmware's statusCode 1 reply instead of a fake success."""
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    ws = _RecordingWS()
+    svc._ws = ws  # type: ignore[assignment]
+
+    async def call(fn: str, message_id: int, *, response_expected: bool = True) -> None:
+        msg = {
+            "functionName": fn,
+            "messageId": message_id,
+            "inResponseTo": 0,
+            "responseExpected": response_expected,
+            "payload": {"a": 1},
+        }
+        await svc._handle_msg(msg, svc._state_epoch, svc._adoption_generation)
+
+    # Before paramAgreement enables status codes, the stock firmware stays silent.
+    await call("FutureFunction", 10)
+    assert ws.frames == []
+
+    await svc._dispatch_rpc("ubnt_avclient_paramAgreement", {"enableStatusCodes": True})
+    await call("FutureFunction", 11)
+    reply = ws.frames.pop()
+    assert reply["functionName"] == "FutureFunction"
+    assert reply["inResponseTo"] == 11
+    assert reply["responseExpected"] is False
+    assert reply["statusCode"] == 1
+    assert reply["payload"] == {"desc": "Not Implemented"}
+
+    # Notifications never get a reply, and known functions keep a plain success.
+    await call("FutureNotification", 12, response_expected=False)
+    await call("ChangeOsdSettings", 13)
+    assert len(ws.frames) == 1
+    assert "statusCode" not in ws.frames[0]
+    assert ws.frames[0]["payload"] == {"a": 1}
+
+
 @pytest.mark.parametrize("wait_to_cancel", [1, 2], ids=["sigterm", "sigkill"])
 async def test_terminate_process_cancels_pending_wait(wait_to_cancel):
     waiting = asyncio.Event()
