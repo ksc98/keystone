@@ -487,3 +487,40 @@ async def test_runtime_drains_search_when_adoption_finishes_during_shutdown(tmp_
     finally:
         await restarted.stop()
     assert active_searches == 0
+
+
+async def test_runtime_starts_without_waiting_for_the_clip_model(tmp_path, monkeypatch):
+    """Loading CLIP takes seconds (minutes on a first download); only search needs it."""
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.device.bind_host = "127.0.0.1"
+    cfg.device.advertise_ip = "127.0.0.1"
+    cfg.device.mgmt_port = 0
+    cfg.device.discovery_enabled = False
+    cfg.device.mgmt_use_tls = False
+    cfg.web.enabled = False
+    cfg.aiport.enabled = False
+
+    async def hold(service):
+        await asyncio.Future()
+
+    monkeypatch.setattr("keystone.app.load_or_pin_fingerprint", lambda *args, **kwargs: ("ab" * 32, True))
+    monkeypatch.setattr("keystone.app.ControlService._run_loop", hold)
+    monkeypatch.setattr("keystone.app.SearchService._connect_once", hold)
+    loading = asyncio.Event()
+    release = asyncio.Event()
+    embedder = _FakeEmbedder()
+
+    async def slow_prepare() -> None:
+        loading.set()
+        await release.wait()
+
+    monkeypatch.setattr(embedder, "prepare", slow_prepare)
+    runtime = KeystoneRuntime(cfg, embedder=embedder, vision=_FakeVision())
+    await asyncio.wait_for(runtime.start(), 2)
+    try:
+        await asyncio.wait_for(loading.wait(), 2)
+        assert runtime.control is not None and runtime.search is not None
+    finally:
+        # Shutdown doesn't wait for a load still in progress.
+        await asyncio.wait_for(runtime.stop(), 3)
+    assert runtime._embedder_prepare_task is None
