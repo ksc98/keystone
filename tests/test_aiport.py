@@ -12,6 +12,7 @@ import socket
 import ssl
 import struct
 import sys
+import time
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -1673,6 +1674,109 @@ async def test_flv_relay_multichannel_fanout_and_isolation(tmp_path: Path, monke
         await asyncio.sleep(0.15)
         assert len(received[0]) > v1_after_remove
         assert relay.restarts == 0
+    finally:
+        await relay.stop()
+        server.close()
+        await server.wait_closed()
+
+
+def test_arrival_clock_ignores_read_delays_and_follows_the_stream():
+    clock = aiport_flv._ArrivalClock()
+    assert clock.wall(0) is None
+    assert clock.observe(0, 10_000) == 10_000
+    # Read 400 ms late: the frame still arrived 10 s after FLV time 0.
+    assert clock.observe(1_000, 11_400) == 11_000
+    assert clock.observe(2_000, 12_010) == 12_000
+    # A smaller delay is the new floor at once.
+    assert clock.observe(3_000, 12_990) == 12_990
+    assert clock.wall(4_000) == 13_990
+    # The floor expires after the window, so the clock follows drift.
+    assert clock.observe(16_000, 26_020) == 26_020
+    # FLV time going back starts over instead of mapping frames seconds too early.
+    assert clock.observe(0, 26_100) == 26_100
+
+
+async def test_flv_relay_clocks_skip_event_loop_delays(tmp_path: Path):
+    """Protect places video by onClockSync and detections by current_clocks: neither may move when
+    the event loop is busy while FFmpeg delivers frames."""
+    import stat
+    import sys
+
+    from keystone.aiport_flv import FlvStreamRelay, build_flv_tag
+
+    avc_seq = bytes.fromhex("170000000001640028ffe100046764002801000468ee06e0")
+    keyframe = b"\x17\x01\x00\x00\x00\x00\x00\x00\x04\x65\x88\x84\x21"
+    pframe = b"\x27\x01\x00\x00\x00\x00\x00\x00\x04\x41\x9a\x22\x10"
+    fake_ffmpeg = tmp_path / "fake_ffmpeg.py"
+    fake_ffmpeg.write_text(
+        "\n".join(
+            [
+                f"#!{sys.executable}",
+                "import sys, time",
+                f"avc = {build_flv_tag(0x09, avc_seq, 0, extended=False)!r}",
+                "def tag(payload, ts):",
+                "    sz = len(payload)",
+                "    hdr = bytes([9, (sz>>16)&255, (sz>>8)&255, sz&255, (ts>>16)&255, (ts>>8)&255, ts&255, (ts>>24)&255, 0, 0, 0])",
+                "    return hdr + payload + (11 + sz).to_bytes(4, 'big')",
+                "out = sys.stdout.buffer",
+                "out.write(b'FLV\\x01\\x01\\x00\\x00\\x00\\x09\\x00\\x00\\x00\\x00' + avc)",
+                "start = time.monotonic()",
+                "for i in range(150):",
+                "    time.sleep(max(0, start + i * 0.04 - time.monotonic()))",
+                f"    out.write(tag({keyframe!r} if i % 5 == 0 else {pframe!r}, i * 40))",
+                "    out.flush()",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    fake_ffmpeg.chmod(fake_ffmpeg.stat().st_mode | stat.S_IXUSR)
+
+    received = bytearray()
+
+    async def handle_ingest(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        while chunk := await reader.read(65536):
+            received.extend(chunk)
+        writer.close()
+
+    server = await asyncio.start_server(handle_ingest, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    relay = FlvStreamRelay(
+        ffmpeg_path=str(fake_ffmpeg),
+        device_id="025219A24DD8",
+        rtsp_url="rtsp://127.0.0.1/mock",
+        destination=f"tcp://127.0.0.1:{port}?retryInterval=1",
+        stream_name="HIGH_REC_001",
+        channel="video1",
+    )
+
+    def sync_offsets() -> list[float]:
+        offsets = []
+        start = 0
+        while (start := received.find(b"onClockSync", start) + 1) > 0:
+            body = received[start:start + 80]
+            values = {}
+            for key in (b"streamClock", b"wallClock"):
+                at = body.index(key + b"\x00") + len(key) + 1
+                values[key] = struct.unpack(">d", body[at:at + 8])[0]
+            offsets.append(values[b"wallClock"] - values[b"streamClock"])
+        return offsets
+
+    try:
+        relay.start()
+        async with asyncio.timeout(3):
+            while not sync_offsets():
+                await asyncio.sleep(0.02)
+        await asyncio.sleep(1.9)
+        # Keep the loop busy while FFmpeg delivers the next frames, including a keyframe that
+        # carries the next clock sync.
+        time.sleep(0.6)
+        async with asyncio.timeout(3):
+            while len(sync_offsets()) < 2:
+                await asyncio.sleep(0.02)
+        wall_ms, stream_ms = relay.current_clocks()
+        offsets = sync_offsets()
+        assert max(offsets) - min(offsets) < 100, offsets
+        assert abs((wall_ms - stream_ms) - offsets[0]) < 100
     finally:
         await relay.stop()
         server.close()

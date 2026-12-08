@@ -11,6 +11,7 @@ import re
 import ssl
 import struct
 import time
+from collections import deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import BinaryIO
@@ -356,6 +357,42 @@ class _FlvChannelSink:
     closed: bool = False
 
 
+class _ArrivalClock:
+    """Maps FLV time to the wall time FFmpeg delivered each tag, without event loop delays.
+
+    The relay reads FFmpeg's output on the event loop, so the time a tag is read also includes how
+    long the loop was busy with other work, which grows with inference on several cameras. The
+    smallest gap between read time and FLV time over a short window is the stream's own delivery
+    delay. Protect places recorded video by the wall clocks in onClockSync, and detections by
+    their timestamps, so both have to come from this mapping or boxes drift off the video.
+    """
+
+    WINDOW_MS = 10_000
+    # FLV time doesn't go backwards within one FFmpeg run, but the read delay can't plausibly grow
+    # this much either: start over from the new delay rather than map frames seconds too early.
+    RESET_MS = 5_000
+
+    def __init__(self) -> None:
+        # (read wall ms, read wall - FLV time), with increasing offsets: the first is the minimum.
+        self._samples: deque[tuple[int, int]] = deque()
+
+    def observe(self, ts_ms: int, read_wall_ms: int) -> int:
+        """Record a tag read at ``read_wall_ms`` and return the wall time it was delivered."""
+        offset = read_wall_ms - ts_ms
+        samples = self._samples
+        if samples and offset - samples[0][1] > self.RESET_MS:
+            samples.clear()
+        while samples and samples[-1][1] >= offset:
+            samples.pop()
+        samples.append((read_wall_ms, offset))
+        while read_wall_ms - samples[0][0] > self.WINDOW_MS:
+            samples.popleft()
+        return ts_ms + samples[0][1]
+
+    def wall(self, ts_ms: int) -> int | None:
+        return ts_ms + self._samples[0][1] if self._samples else None
+
+
 def _local_header(tag_type: int) -> bytes:
     return b"FLV\x01" + bytes([0x01 if tag_type == _FLV_VIDEO else 0x04]) + b"\0\0\0\x09\0\0\0\0"
 
@@ -555,6 +592,7 @@ class FlvStreamRelay:
         self.running = False
         self.last_stream_clock_ms = 0
         self.last_wall_clock_ms = 0
+        self._arrival = _ArrivalClock()
         self.bytes_sent = 0
         self.restarts = 0
         self.last_error: str | None = None
@@ -1102,8 +1140,10 @@ class FlvStreamRelay:
         now_mono: float,
     ) -> bool:
         bootstrap_ts = gop_tags[0][0] if gop_tags else ts_ms
-        wall_ms = int(time.time() * 1000) + self._clock_offset_ms()
-        bootstrap_wall_ms = max(0, wall_ms - max(0, ts_ms - bootstrap_ts))
+        bootstrap_wall_ms = self._arrival.wall(bootstrap_ts)
+        if bootstrap_wall_ms is None:
+            wall_ms = int(time.time() * 1000) + self._clock_offset_ms()
+            bootstrap_wall_ms = max(0, wall_ms - max(0, ts_ms - bootstrap_ts))
 
         meta_data = (
             _rewrite_metadata_stream_name(cached_metadata, sink.stream_name)
@@ -1301,6 +1341,7 @@ class FlvStreamRelay:
                 self._audio_header_failures = 0
                 self._next_audio_retry_mono = 0.0
             ext_head = bytes([*flv_head[:4], (flv_head[4] & 0x05) | 0x02, *flv_head[5:]])
+            arrival = self._arrival = _ArrivalClock()
             self.last_error = None
 
             cached_metadata: bytes | None = None
@@ -1391,7 +1432,11 @@ class FlvStreamRelay:
                 )
                 std_wire = tag_hdr + body_and_prev
                 raw_wire = std_wire + build_extended_trailer(ts_ms)
-                wall_ms = int(time.time() * 1000) + self._clock_offset_ms()
+                read_wall_ms = int(time.time() * 1000) + self._clock_offset_ms()
+                if tag_type == _FLV_VIDEO:
+                    wall_ms = arrival.observe(ts_ms, read_wall_ms)
+                else:
+                    wall_ms = min(read_wall_ms, arrival.wall(ts_ms) or read_wall_ms)
 
                 if tag_type in (_FLV_VIDEO, _FLV_AUDIO):
                     if not self._stream_established and cached_avc_seq is not None and is_keyframe:
