@@ -1,0 +1,53 @@
+{{- $fullName := include "keystone.fullname" . -}}
+{{- $m := .Values.lan.multus -}}
+{{- if and $m.enabled $m.createNetworkAttachment }}
+---
+apiVersion: k8s.cni.cncf.io/v1
+kind: NetworkAttachmentDefinition
+metadata:
+  name: {{ include "keystone.networkName" . }}
+  labels:
+    {{- include "keystone.labels" . | nindent 4 }}
+spec:
+  {{- $cfg := dict "cniVersion" "1.0.0" "type" "macvlan" "mode" "bridge" "capabilities" (dict "ips" true "mac" true) "ipam" (dict "type" "static") }}
+  {{- with $m.master }}{{- $_ := set $cfg "master" . }}{{- end }}
+  config: {{ $cfg | toJson | quote }}
+{{- end }}
+{{- if .Values.lan.service.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullName }}-lan
+  labels:
+    {{- include "keystone.labels" . | nindent 4 }}
+  {{- with .Values.lan.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: LoadBalancer
+  # PostgreSQL and adoption check Protect's source address.
+  externalTrafficPolicy: Local
+  {{- with .Values.lan.service.loadBalancerIP }}
+  loadBalancerIP: {{ . }}
+  {{- end }}
+  selector:
+    {{- include "keystone.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: aikey
+      port: 8080
+      targetPort: aikey
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+    {{- if .Values.aiport.enabled }}
+    - name: aiport
+      port: 443
+      targetPort: aiport
+    {{- end }}
+    - name: discovery
+      port: 10001
+      targetPort: discovery
+      protocol: UDP
+{{- end }}

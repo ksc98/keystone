@@ -1,0 +1,14 @@
+apiVersion: v2
+name: keystone
+description: Keystone, a virtual UniFi Protect AI Key and AI Port, as the all-in-one image on a dedicated LAN IP
+type: application
+version: 0.1.0
+appVersion: "0.1.10"
+home: https://github.com/seeARMS/keystone
+sources:
+  - https://github.com/seeARMS/keystone
+keywords:
+  - unifi
+  - protect
+  - ai-key
+  - onvif
