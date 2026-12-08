@@ -14,14 +14,22 @@ external_postgres=false
 db_pid=
 ks_pid=
 
+# Without CAP_KILL (a container that drops all capabilities), root can't signal processes
+# of another user, so signal as their owner.
+terminate_as_keystone() {
+  kill -TERM "$1" 2>/dev/null && return
+  [ -d "/proc/$1" ] || return 0  # already exited
+  setpriv --reuid=keystone --regid=keystone --clear-groups -- kill -TERM "$1" 2>/dev/null || true
+}
+
 stop_all() {
   if [ -n "$ks_pid" ]; then
-    kill -TERM "$ks_pid" 2>/dev/null || true
+    terminate_as_keystone "$ks_pid"
     wait "$ks_pid" 2>/dev/null || true
   fi
   if [ -n "$db_pid" ]; then
     if $external_postgres; then
-      kill -TERM "$db_pid" 2>/dev/null || true
+      terminate_as_keystone "$db_pid"
     else
       as_postgres pg_ctl -D "$PGDATA" -m fast -w stop >/dev/null 2>&1 || true
     fi

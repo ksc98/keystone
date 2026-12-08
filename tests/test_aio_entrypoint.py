@@ -768,3 +768,23 @@ def test_aio_uses_yaml_url_with_explicit_provider(aio_start, provider):
     assert vision["enabled"]
     assert vision["provider"] == provider
     assert vision["base_url"] == VISION_URL
+
+
+def test_aio_stop_signals_keystone_as_its_owner_without_cap_kill(tmp_path):
+    """Root without CAP_KILL can't signal the keystone user's process; fall back to its uid."""
+    log = tmp_path / "setpriv.log"
+    script = f"""
+source <(sed -n '/^terminate_as_keystone()/,/^}}/p' {ENTRYPOINT})
+kill() {{ echo "kill $*" >> {log}; return 1; }}
+setpriv() {{ echo "setpriv $*" >> {log}; }}
+terminate_as_keystone $$
+terminate_as_keystone 999999999
+"""
+    proc = subprocess.Popen(["bash", "-c", script])
+    assert proc.wait(timeout=10) == 0
+    # A process that already exited gets no second attempt.
+    assert log.read_text().splitlines() == [
+        f"kill -TERM {proc.pid}",
+        f"setpriv --reuid=keystone --regid=keystone --clear-groups -- kill -TERM {proc.pid}",
+        "kill -TERM 999999999",
+    ]
