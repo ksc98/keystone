@@ -6,6 +6,7 @@ Portions adapted from Olli0103/unifi-protect-local-ai (Apache-2.0); modified for
 from __future__ import annotations
 
 import asyncio
+import bisect
 import contextlib
 import errno
 import hmac
@@ -288,6 +289,31 @@ ANALYZER_OVERFLOW_WARN_INTERVAL_S = 600.0
 SOURCE_SNAPSHOT_TIMEOUT_S = 8.0
 # The session has no read timeout and heartbeats start only after the upgrade, so bound the handshake.
 WS_HANDSHAKE_TIMEOUT_S = 30.0
+# Protect charges each paired camera capacity points from the width x height x fps of its
+# high-quality channel: up to 1920x1080 at 30 fps, then up to 121,927,680 pixels/s, then up to
+# 3840x2160 at 30 fps, then anything larger (`getAiPortCameraCapacityPoints` in Protect 7.4).
+_AIPORT_LOAD_BUCKETS = (62_208_000, 121_927_680, 248_832_000)
+# Points per bucket for each AI Port type, in the units the firmware reports: Protect's profile
+# value x 10, because Protect reads `usedPoints / 10` as the AI Port's utilization. ONVIF cameras
+# use the third-party column, cameras paired through UiStreamControl the UniFi column. An AI Port
+# holds 1.0 (0xa5f1) or 3.0 (0xa5f5) points, so 10 or 30 here.
+_AIPORT_CAMERA_POINTS = {
+    "0xa5f1": {"onvif": (3.0, 5.0, 10.0, 10.0), "ui": (2.0, 2.5, 5.0, 10.0)},
+    "0xa5f5": {"onvif": (5.0, 5.0, 10.0, 10.0), "ui": (2.0, 2.5, 5.0, 10.0)},
+}
+
+
+def aiport_camera_points(sysid: str, width: int, height: int, fps: int, *, ui: bool) -> float:
+    """Capacity points one paired camera uses on an AI Port of type ``sysid``."""
+    profile = _AIPORT_CAMERA_POINTS.get(sysid.lower(), _AIPORT_CAMERA_POINTS["0xa5f5"])
+    points = profile["ui" if ui else "onvif"]
+    load = width * height * fps
+    if load <= 0:
+        # Protect charges a camera without known dimensions the most a camera can cost.
+        return max(points)
+    return points[bisect.bisect_left(_AIPORT_LOAD_BUCKETS, load)]
+
+
 # AI Port LPR runs at most this often per camera while a vehicle is visible.
 LPR_MIN_INTERVAL_S = 1.5
 LPR_MOTION_INTERVAL_S = 2.5
@@ -577,7 +603,7 @@ class AnalyzerSnapshotFrames:
 
 
 class AiPortService:
-    """Emulates a native UniFi UP AI PORT X (0xa5f5) supporting up to 10x 1080p ONVIF cameras."""
+    """Emulates a native UniFi UP AI PORT X (0xa5f5), which holds 6 ONVIF cameras at 1080p30."""
 
     def __init__(
         self,
@@ -1637,13 +1663,14 @@ class AiPortService:
                 "list": [
                     {
                         "deviceID": cam.device_id,
-                        "points": 3,
+                        "points": self._camera_points(cam),
                         "streamUrl": cam.stream_url,
                         "type": "ui" if cam.ui_source else "onvif",
                         **(cam.ui_source or {}),
                     }
                     for cam in self._cameras.values()
-                ]
+                ],
+                "usedPoints": self._used_points(),
             }
 
         if fn == "ResetAIPortStreams":
@@ -1678,8 +1705,8 @@ class AiPortService:
                 return {"status": "error", "description": "device reset"}
             if not result:
                 return {"status": "error", "description": "camera teardown failed"}
-            used_points = len(self._cameras) * 3
-            LOG.info("AI Port unpaired/stopped ONVIF camera %s (usedPoints=%d)", dev_id, used_points)
+            used_points = self._used_points()
+            LOG.info("AI Port unpaired/stopped ONVIF camera %s (usedPoints=%g)", dev_id, used_points)
             return {"status": "stopped", "usedPoints": used_points}
 
         if fn == "OnvifStreamControl":
@@ -1922,16 +1949,16 @@ class AiPortService:
             else:
                 scheme, port = "rtsp", source["port"]
             payload = {**payload, "streamUrl": f"{scheme}://{host}:{port}/{source['uri']}"}
-        reply = await self._handle_onvif_stream_control(
-            payload, discover_substream=False
+        return await self._handle_onvif_stream_control(
+            payload, discover_substream=False, ui_source=source
         )
-        cam = self._cameras.get(str(payload.get("deviceID") or "").strip().upper())
-        if cam is not None and source:
-            cam.ui_source = source
-        return reply
 
     async def _handle_onvif_stream_control(
-        self, payload: dict[str, Any], *, discover_substream: bool = True
+        self,
+        payload: dict[str, Any],
+        *,
+        discover_substream: bool = True,
+        ui_source: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         dev_id = str(payload.get("deviceID") or "").strip().upper()
         if not dev_id:
@@ -1964,6 +1991,8 @@ class AiPortService:
         cam.height = int(payload.get("height") or cam.height or 1080)
         cam.fps = int(payload.get("fps") or cam.fps or 25)
         cam.audio = audio
+        if ui_source:
+            cam.ui_source = ui_source
 
         if cam.relay is None:
             cam.relay = self._create_camera_relay(cam)
@@ -1980,9 +2009,9 @@ class AiPortService:
             )
         self._ensure_analyzer(cam)
         await self._sync_audio_vad(cam)
-        used_points = len(self._cameras) * 3
+        used_points = self._used_points()
         LOG.info(
-            "AI Port paired camera %s (%dx%d@%dfps, audio=%s, usedPoints=%d)",
+            "AI Port paired camera %s (%dx%d@%dfps, audio=%s, usedPoints=%g)",
             dev_id,
             cam.width,
             cam.height,
@@ -1994,6 +2023,14 @@ class AiPortService:
         # Schedule EventFeatureFlagsUpdated + EventAIPortStatus after OnvifStreamControl reply
         asyncio.create_task(self._emit_camera_ready(cam))
         return {"status": "started", "usedPoints": used_points}
+
+    def _camera_points(self, cam: PairedCameraState) -> float:
+        return aiport_camera_points(
+            self.config.aiport.sysid, cam.width, cam.height, cam.fps, ui=cam.ui_source is not None
+        )
+
+    def _used_points(self) -> float:
+        return sum(self._camera_points(cam) for cam in self._cameras.values())
 
     def _uses_camera_clock(self, cam: PairedCameraState) -> bool:
         target = str(self.config.aiport.camera_clock or "").strip().upper()

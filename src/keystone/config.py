@@ -381,7 +381,7 @@ DEFAULT_AUDIO_ALARMS_MIN_DBFS = -42.0
 class AiPortConfig:
     enabled: bool = False
     hostname: str = f"{DEFAULT_HOSTNAME}-aiport"
-    model: str = "UP AI PORT X"  # Supports up to 10x 1080p ONVIF cameras (3.0 capacity pts)
+    model: str = "UP AI PORT X"  # 3.0 capacity points: 6 ONVIF cameras at 1080p30
     sysid: str = "0xa5f5"
     firmware_version: str = "5.0.0"
     mac: str = ""  # Auto-generated and persisted under <state_dir>/aiport if blank

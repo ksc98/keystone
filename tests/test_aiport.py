@@ -549,7 +549,7 @@ async def test_aiport_adopt_pair_and_snapshot_upload(tmp_path: Path):
             if 199 in responses and 200 in responses:
                 break
             await asyncio.sleep(0.05)
-        assert responses[199]["payload"] == {"list": []}
+        assert responses[199]["payload"] == {"list": [], "usedPoints": 0}
         assert "audio" in responses[200]["payload"]
         assert set(responses[200]["payload"]["video"].keys()) == {"video1", "video2", "video3"}
 
@@ -578,7 +578,8 @@ async def test_aiport_adopt_pair_and_snapshot_upload(tmp_path: Path):
         await asyncio.wait_for(flags_seen.wait(), timeout=10)
         await asyncio.wait_for(ready_seen.wait(), timeout=10)
         assert responses[201]["payload"]["status"] == "started"
-        assert responses[201]["payload"]["usedPoints"] == 3
+        # A 1080p25 ONVIF camera costs Protect 0.5 of the AI Port X's 3.0 points, reported x 10
+        assert responses[201]["payload"]["usedPoints"] == 5
         assert flags_payloads[0]["deviceID"] == "AABBCCDDEEFF"
         assert flags_payloads[0]["smartDetect"] == [
             "person",
@@ -3276,7 +3277,7 @@ async def test_onvif_stream_control_recreates_avc_incompatible_relay(tmp_path: P
 
     try:
         reply = await svc._dispatch_rpc("OnvifStreamControl", pair)
-        assert reply == {"status": "started", "usedPoints": 3}
+        assert reply == {"status": "started", "usedPoints": 5}
         assert cam.relay is not None and cam.relay is not first_relay
         assert not cam.relay.avc_incompatible
         assert cam.relay.active_channels == ["video1"]
@@ -3787,7 +3788,8 @@ async def test_ui_stream_control_pairs_unifi_camera_from_protect_restream(
         "fps": 30,
     }
     reply = await svc._dispatch_rpc("UiStreamControl", pair)
-    assert reply == {"status": "started", "usedPoints": 3}
+    # A 1080p30 UniFi camera costs 0.2 points, reported x 10
+    assert reply == {"status": "started", "usedPoints": 2}
     cam = svc._cameras["AABBCCDDEEFF"]
     assert cam.stream_url == "rtsp://192.0.2.1:7447/streamtoken"
     assert (cam.width, cam.height, cam.fps) == (1920, 1080, 30)
@@ -3796,7 +3798,7 @@ async def test_ui_stream_control_pairs_unifi_camera_from_protect_restream(
     assert listed == [
         {
             "deviceID": "AABBCCDDEEFF",
-            "points": 3,
+            "points": 2,
             "streamUrl": "rtsp://192.0.2.1:7447/streamtoken",
             "type": "ui",
             "ip": "192.0.2.1",
@@ -3823,7 +3825,8 @@ async def test_ui_stream_control_pairs_unifi_camera_from_protect_restream(
     reply = await svc._dispatch_rpc(
         "UiStreamControl", {"streaming": False, "deviceID": "AABBCCDDEEFF"}
     )
-    assert reply == {"status": "stopped", "usedPoints": 6}
+    # The ONVIF camera (5) and the second UniFi camera (2) remain
+    assert reply == {"status": "stopped", "usedPoints": 7}
     assert "AABBCCDDEEFF" not in svc._cameras
 
     # Without a restream address there is nothing to pull, so it errors instead of pairing
@@ -3832,6 +3835,67 @@ async def test_ui_stream_control_pairs_unifi_camera_from_protect_restream(
     )
     assert reply == {"status": "error", "description": "missing streamUrl"}
     assert "AABBCCDDEE11" not in svc._cameras
+
+
+@pytest.mark.parametrize(
+    ("sysid", "width", "height", "fps", "ui", "expected"),
+    [
+        # 1920 x 1080 x 30 = 62,208,000 is the top of the lowest bucket
+        ("0xa5f5", 1920, 1080, 30, False, 5.0),
+        ("0xa5f5", 2560, 1440, 30, False, 5.0),
+        ("0xa5f5", 3840, 2160, 30, False, 10.0),
+        ("0xa5f5", 3840, 2160, 60, False, 10.0),
+        ("0xa5f5", 1920, 1080, 30, True, 2.0),
+        ("0xa5f5", 1920, 1080, 31, True, 2.5),
+        ("0xa5f5", 3840, 2160, 30, True, 5.0),
+        ("0xa5f5", 3840, 2160, 31, True, 10.0),
+        ("0xa5f1", 1920, 1080, 30, False, 3.0),
+        ("0xa5f1", 1920, 1080, 31, False, 5.0),
+        # Unknown dimensions cost the most; an unknown sysid uses the AI Port X profile
+        ("0xa5f5", 0, 0, 0, False, 10.0),
+        ("0xffff", 1920, 1080, 30, False, 5.0),
+    ],
+)
+def test_aiport_camera_points_follow_protect_capacity_profile(sysid, width, height, fps, ui, expected):
+    assert aiport.aiport_camera_points(sysid, width, height, fps, ui=ui) == expected
+
+
+async def test_aiport_reports_capacity_points_protect_expects(tmp_path: Path, monkeypatch):
+    """Protect flags an AI Port whose usedPoints / 10 differs from its own per-camera sum."""
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    monkeypatch.setattr(svc, "_ensure_analyzer", lambda cam: None)
+    monkeypatch.setattr(svc, "_sync_audio_vad", AsyncMock())
+    monkeypatch.setattr(svc, "_emit_camera_ready", AsyncMock())
+    monkeypatch.setattr(aiport_flv.FlvStreamRelay, "start", lambda self: None)
+
+    def pair(dev_id: str, width: int, height: int) -> dict[str, Any]:
+        return {
+            "deviceID": dev_id,
+            "streaming": True,
+            "streamUrl": f"rtsp://192.0.2.10/{dev_id}",
+            "width": width,
+            "height": height,
+            "fps": 30,
+        }
+
+    try:
+        assert (await svc._dispatch_rpc("OnvifStreamControl", pair("A1", 1920, 1080)))[
+            "usedPoints"
+        ] == 5
+        assert (await svc._dispatch_rpc("OnvifStreamControl", pair("B2", 3840, 2160)))[
+            "usedPoints"
+        ] == 15
+        listed = await svc._dispatch_rpc("GetStreamList", {})
+        assert {e["deviceID"]: e["points"] for e in listed["list"]} == {"A1": 5.0, "B2": 10.0}
+        assert listed["usedPoints"] == 15
+        reply = await svc._dispatch_rpc("OnvifStreamControl", {"deviceID": "B2", "streaming": False})
+        assert reply == {"status": "stopped", "usedPoints": 5}
+    finally:
+        for cam in list(svc._cameras.values()):
+            await svc._stop_camera_pipelines(cam)
 
 
 @pytest.mark.parametrize(
@@ -3856,7 +3920,7 @@ async def test_ui_stream_control_restream_tls_pulls_protect_rtsps(
 
     pair = {"streaming": True, "ip": ip, "port": "7447", "uri": "streamtoken", "deviceID": "aabbccddeeff"}
     reply = await svc._dispatch_rpc("UiStreamControl", pair)
-    assert reply == {"status": "started", "usedPoints": 3}
+    assert reply == {"status": "started", "usedPoints": 2}
     assert svc._cameras["AABBCCDDEEFF"].stream_url == expected
 
     # Protect's own restream details are still reported back unchanged.
