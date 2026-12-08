@@ -367,6 +367,42 @@ def test_motion_gate_and_smart_detect_tracker_lifecycle():
     assert full_jpg is not None and full_jpg.startswith(b"\xff\xd8\xff")
 
 
+async def test_stopping_a_camera_closes_its_open_smart_detect_event(tmp_path: Path):
+    """Protect keeps an event open until its leave, so stopping the analyzer must send one."""
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    sent: list[tuple[str, dict[str, Any]]] = []
+
+    async def record(fn: str, payload: dict[str, Any] | None = None, **_kwargs: Any) -> int:
+        sent.append((fn, payload or {}))
+        return 1
+
+    svc._send_msg = record  # type: ignore[method-assign]
+    bright = _make_jpeg((180, 180, 180))
+    det = Detection(
+        object_type="vehicle", confidence=0.62, box_1000=(200, 200, 300, 250),
+        box_norm=(0.2, 0.2, 0.5, 0.45), vehicle_type="car",
+    )
+    cam = PairedCameraState(device_id="AABBCCDDEEFF", stream_url="rtsp://192.0.2.10/stream")
+    cam.tracker = SmartDetectTracker(
+        device_id=cam.device_id, snapshots=svc.snapshots, confirm_hits=2, leave_grace_ms=2000,
+    )
+    assert cam.tracker.flush_leave() is None
+    cam.tracker.update([det], bright, wall_ms=1000, stream_ms=100)
+    assert cam.tracker.update([det], bright, wall_ms=1500, stream_ms=600)[0]["edgeType"] == "enter"
+
+    await svc._stop_camera_pipelines(cam)
+
+    ((fn, leave),) = sent
+    assert fn == "EventSmartDetect"
+    assert leave["edgeType"] == "leave"
+    assert leave["clockWall"] == 1500
+    assert leave["smartDetectSnapshots"][0]["boundingBox"] == [200, 200, 300, 250]
+    assert cam.tracker.flush_leave() is None
+
+
 def test_aiport_discovery_tlv():
     mac = "02AABBCCDDEE"
     assert parse_discovery_query(b"\x01\x00\x00\x00", mac) == 0
