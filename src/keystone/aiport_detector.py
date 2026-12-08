@@ -1060,6 +1060,8 @@ class SmartDetectTracker:
     leave_grace_ms: int = 3500
     max_event_ms: int = 60_000
     moving_interval_ms: int = 500
+    # Time between analyzed frames (1000 / aiport.detect_fps).
+    sample_interval_ms: int = 1000
     stationary_timeout_ms: int = 12_000
     stationary_iou: float = 0.80
     stationary_shift: float = 0.035
@@ -2110,6 +2112,18 @@ class SmartDetectTracker:
             per_zone[1] = 0
         return {str(zid): {"level": lvl, "status": edge_type} for zid, lvl in sorted(per_zone.items())}
 
+    @property
+    def display_timeout_ms(self) -> int:
+        """How long Protect keeps showing a box after its update (displayTimeoutMSec).
+
+        Protect hides a box 500 ms after its last update when the payload has no
+        displayTimeoutMSec. A moving box is updated on the first analyzed frame at least
+        moving_interval_ms after its last update, and that frame can arrive one sample late, so
+        a box has to last that long or it blinks between updates.
+        """
+        step = max(1, self.sample_interval_ms)
+        return -(-self.moving_interval_ms // step) * step + step
+
     def _build_payload(
         self,
         edge_type: str,
@@ -2126,6 +2140,7 @@ class SmartDetectTracker:
             "clockWall": wall_ms,
             "clockStream": stream_ms,
             "clockStreamRate": 1000,
+            "displayTimeoutMSec": self.display_timeout_ms,
             "edgeType": edge_type,
             "descriptors": descriptors,
             "zonesStatus": self._zones_status(tracks, edge_type),
@@ -2311,6 +2326,7 @@ class SmartDetectTracker:
             "clockWall": wall_ms,
             "clockStream": stream_ms,
             "clockStreamRate": 1000,
+            "displayTimeoutMSec": self.display_timeout_ms,
             "edgeType": "leave",
             "descriptors": descriptors,
             "zonesStatus": self._zones_status(ranked, "leave", use_best=True),

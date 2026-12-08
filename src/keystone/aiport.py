@@ -2638,6 +2638,7 @@ class AiPortService:
                 stationary_timeout_ms=int(self.config.aiport.stationary_timeout_seconds * 1000),
                 reentry_ms=int(self.config.aiport.reentry_seconds * 1000),
                 frame_aspect=cam.width / cam.height,
+                sample_interval_ms=round(1000 / self.config.aiport.detect_fps),
             )
         if cam.analyzer_task is None or cam.analyzer_task.done():
             cam.analyzer_task = asyncio.create_task(
