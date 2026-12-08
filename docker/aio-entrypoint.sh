@@ -130,7 +130,7 @@ EOF
   db_pid=$!
   until as_postgres pg_isready -q -h "$SOCKET_DIR"; do
     kill -0 "$db_pid" 2>/dev/null || { echo "PostgreSQL failed to start." >&2; exit 1; }
-    sleep 1
+    sleep 0.1
   done
   if [ "$(pg -c "SELECT 1 FROM pg_database WHERE datname = 'unifi-protect'")" = 1 ]; then
     pg -v keystone_roles_only=1 -f /app/docker/init-protect-db.sql
