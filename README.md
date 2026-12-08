@@ -387,7 +387,7 @@ aiport:
   enabled: true
 ```
 
-The virtual AI Port requires H.264 (AVC) for live view and recordings. Keystone relays native H.264 without re-encoding. For H.265 (HEVC) cameras, Keystone can [re-encode the video to H.264 using VA-API](#ai-port-va-api-transcoding). If transcoding is unavailable or fails, detections can still work through direct RTSP analysis while Protect receives no video from the relay.
+The virtual AI Port requires H.264 (AVC) for live view and recordings. Keystone relays native H.264 without re-encoding. For H.265 (HEVC) cameras, Keystone can [pass the video through unchanged](#ai-port-hevc-pass-through) or [re-encode it to H.264 using VA-API](#ai-port-va-api-transcoding). If transcoding is unavailable or fails, detections can still work through direct RTSP analysis while Protect receives no video from the relay.
 
 Restart Keystone, adopt the discovered **AI Port** in **UniFi Protect → UniFi Devices**, pair your ONVIF cameras (or older UniFi cameras without smart detections) to it (up to 10 HD cameras), and enable the smart detections you want on each camera. Package detection and all 9 Protect Smart Audio alarms load automatically only when you enable them in Protect.
 
@@ -644,6 +644,10 @@ At AI Port startup, Keystone warns and uses software decode if an explicitly req
 - **Automatic recovery:** If a GPU reset still drops the OpenCL context (`CL_OUT_OF_RESOURCES`), after 3 device-lost errors within 2 minutes Keystone logs the cause and exits with code `75` so systemd or Docker restarts it with a fresh context. If that happens 3 times within 30 minutes, Keystone starts on CPU instead to prevent a restart loop, and the dashboard flags the GPU as suspended. A manual restart (`systemctl restart keystone` / `docker compose restart`) clears that history and retries the GPU. Tune or disable with `acceleration.restart_on_gpu_loss`, `gpu_loss_max_restarts`, and `gpu_loss_window_minutes` (set `restart_on_gpu_loss: false` if running without a process supervisor).
 
 </details>
+
+### AI Port HEVC pass-through
+
+With `aiport.hevc_passthrough: true` (`KEYSTONE_AIPORT_HEVC_PASSTHROUGH=true`), the relay sends an H.265 (HEVC) camera's video to Protect without decoding or re-encoding it. It tags the stream the way Ubiquiti's own AI Port sends HEVC, so Protect records the camera's original video. Keystone tries this before the VA-API transcode below, and still analyzes the video locally. It needs an FFmpeg that muxes HEVC into FLV, which FFmpeg 7.1 (shipped in the Keystone images) does.
 
 ### AI Port VA-API transcoding
 

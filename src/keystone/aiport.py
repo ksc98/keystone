@@ -2016,6 +2016,7 @@ class AiPortService:
             camera_clock=self._uses_camera_clock(cam),
             local_consumers_wanted=local_consumers_wanted,
             vaapi_transcode=self._relay_vaapi_transcode(),
+            hevc_passthrough=self.config.aiport.hevc_passthrough,
         )
         for channel, (destination, stream_name) in cam.channels.items():
             if channel not in _SUBSTREAM_CHANNELS or not (cam.substream_ready and cam.substream_url):

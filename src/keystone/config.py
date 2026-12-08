@@ -392,6 +392,9 @@ class AiPortConfig:
     # Pull paired UniFi cameras (UiStreamControl) from Protect's RTSPS restream on TCP 7441
     # instead of plain RTSP on 7447. Protect serves the same stream token on both.
     restream_tls: bool = False
+    # Relay an HEVC camera's video to Protect unchanged, tagged as the stock AI Port sends HEVC,
+    # instead of re-encoding it to H.264. Tried before the VA-API transcode.
+    hevc_passthrough: bool = False
     username: str = "ubnt"
     password: str = "ubnt"
     detector_variant: str = "yolox_m"  # "yolox_tiny" (416px) | "yolox_s"/"yolox_m"/"yolox_l" (640px)
@@ -1216,6 +1219,7 @@ def load_config(
         ("AIPORT_ADVERTISE_IP", cfg.aiport, "advertise_ip", str),
         ("AIPORT_MGMT_PORT", cfg.aiport, "mgmt_port", int),
         ("AIPORT_RESTREAM_TLS", cfg.aiport, "restream_tls", _as_bool),
+        ("AIPORT_HEVC_PASSTHROUGH", cfg.aiport, "hevc_passthrough", _as_bool),
         ("AIPORT_DETECTOR_VARIANT", cfg.aiport, "detector_variant", str),
         ("AIPORT_REENTRY_SECONDS", cfg.aiport, "reentry_seconds", float),
         ("AIPORT_DETECT_FPS", cfg.aiport, "detect_fps", float),

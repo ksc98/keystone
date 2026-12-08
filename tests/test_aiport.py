@@ -3250,6 +3250,238 @@ async def test_flv_relay_reencodes_h265_with_vaapi(
         await server.wait_closed()
 
 
+def _ffmpeg_hevc_sequence_start(nal_length_size: int = 4) -> bytes:
+    """FFmpeg enhanced-FLV HEVC sequence start: 0x90, "hvc1", then an hvcC record."""
+    hvcc = bytearray(23)
+    hvcc[0] = 1
+    hvcc[21] = 0xFC | (nal_length_size - 1)
+    hvcc[22] = 3
+    for nal in (b"\x40\x01\x0c", b"\x42\x01\x01", b"\x44\x01\xc0"):
+        hvcc += bytes([0x80 | (nal[0] >> 1)]) + struct.pack(">HH", 1, len(nal)) + nal
+    return b"\x90hvc1" + bytes(hvcc)
+
+
+def _ffmpeg_hevc_frame(nal: bytes, *, keyframe: bool, cts: bytes | None) -> bytes:
+    packet_type = 1 if cts is not None else 3
+    head = bytes([0x80 | (0x10 if keyframe else 0x20) | packet_type]) + b"hvc1"
+    return head + (cts or b"") + struct.pack(">I", len(nal)) + nal
+
+
+def test_hevc_translates_to_stock_ai_port_codec_id_8():
+    """The stock AI Port sends HEVC as FLV codec ID 8; FFmpeg muxes it as enhanced FLV."""
+    body, length_size = aiport_flv.hevc_stock_sequence_header(_ffmpeg_hevc_sequence_start())
+    assert length_size == 4
+    assert body == bytes.fromhex("6801" "000340010c" "0003420101" "00034401c0")
+
+    keyframe = _ffmpeg_hevc_frame(b"\x26\x01\xaa", keyframe=True, cts=b"\xff\xff\xfe")
+    assert aiport_flv.enhanced_hevc_packet_type(keyframe) == 1
+    assert aiport_flv.hevc_stock_media(keyframe, 4) == (
+        bytes.fromhex("1801fffffe" "00000003" "2601aa"),
+        True,
+    )
+    interframe = _ffmpeg_hevc_frame(b"\x02\x01\xbb", keyframe=False, cts=None)
+    assert aiport_flv.hevc_stock_media(interframe, 4) == (
+        bytes.fromhex("2801000000" "00000003" "0201bb"),
+        False,
+    )
+
+    # Shorter NAL length prefixes are widened to the stock 32-bit lengths.
+    _, length_size = aiport_flv.hevc_stock_sequence_header(_ffmpeg_hevc_sequence_start(2))
+    short = b"\xa3hvc1" + b"\x00\x03\x02\x01\xbb" + b"\x00\x02\x02\x01"
+    assert aiport_flv.hevc_stock_media(short, length_size) == (
+        bytes.fromhex("2801000000" "000000030201bb" "000000020201"),
+        False,
+    )
+
+    assert aiport_flv.enhanced_hevc_packet_type(b"\x17\x01\x00\x00\x00") is None
+    with pytest.raises(ValueError):
+        aiport_flv.hevc_stock_sequence_header(b"\x90hvc1\x01")
+    with pytest.raises(ValueError):
+        aiport_flv.hevc_stock_media(b"\x93hvc1\x00\x00\x00\x09\x02", 4)
+
+
+@pytest.mark.parametrize("vaapi", [True, False], ids=["vaapi", "no-vaapi"])
+async def test_flv_relay_tries_hevc_passthrough_before_vaapi(tmp_path: Path, vaapi: bool):
+    """An HEVC source is first copied without -tag:v 7; if that never streams, VA-API takes over."""
+    seen = tmp_path / "args.txt"
+    fake_ffmpeg = tmp_path / "fake_h265_ffmpeg.py"
+    fake_ffmpeg.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        f"with open({str(seen)!r}, 'a') as log:\n"
+        "    print(json.dumps(sys.argv[1:]), file=log)\n"
+        "if '-tag:v' in sys.argv and 'h264_vaapi' not in sys.argv:\n"
+        "    print(\"[flv @ 0x123] Tag [7][0][0][0] incompatible with output codec id '173'\","
+        " file=sys.stderr)\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    fake_ffmpeg.chmod(0o755)
+    server, port = await _start_discard_ingest_server()
+    relay = aiport_flv.FlvStreamRelay(
+        ffmpeg_path=str(fake_ffmpeg), device_id="CAM_HEVC", rtsp_url="rtsp://192.0.2.10/stream",
+        destination=f"tcp://127.0.0.1:{port}", include_audio=False,
+        vaapi_transcode=(
+            aiport_flv.VaapiTranscode("/dev/dri/renderD128", True, None) if vaapi else None
+        ),
+        hevc_passthrough=True,
+    )
+    try:
+        relay.start()
+        async with asyncio.timeout(5):
+            while not relay.avc_incompatible:
+                await asyncio.sleep(0.05)
+        tagged, passthrough, *rest = map(json.loads, seen.read_text().splitlines())
+        assert tagged[tagged.index("-tag:v") + 1] == "7"
+        assert passthrough[passthrough.index("-c:v") + 1] == "copy"
+        assert "-tag:v" not in passthrough
+        assert not relay.hevc
+        if vaapi:
+            (encode,) = rest
+            assert encode[encode.index("-c:v") + 1] == "h264_vaapi"
+            assert relay.transcoding
+        else:
+            assert rest == []
+            assert "Set the camera's main stream encoding to H.264" in (relay.last_error or "")
+    finally:
+        await relay.stop()
+        server.close()
+        await server.wait_closed()
+
+
+async def test_flv_relay_sends_hevc_to_protect_as_stock_codec_id_8(monkeypatch):
+    """Protect gets the stock tags; local decoders keep FFmpeg's enhanced FLV."""
+    sequence = _ffmpeg_hevc_sequence_start()
+    metadata = b"\x84hvc1\x02\x00\x0acolorInfo"
+    keyframe = _ffmpeg_hevc_frame(b"\x26\x01\xaa", keyframe=True, cts=b"\x00\x00\x00")
+    interframe = _ffmpeg_hevc_frame(b"\x02\x01\xbb", keyframe=False, cts=None)
+    upstream = asyncio.StreamReader()
+
+    async def fake_exec(*_args, **_kwargs):
+        stderr = asyncio.StreamReader()
+        stderr.feed_eof()
+        return SimpleNamespace(stdout=upstream, stderr=stderr, returncode=0)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    received = asyncio.get_running_loop().create_future()
+
+    async def handle_ingest(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            received.set_result(await reader.read())
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async with await asyncio.start_server(handle_ingest, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        relay = aiport_flv.FlvStreamRelay(
+            ffmpeg_path="ffmpeg", device_id="CAM_HEVC", rtsp_url="rtsp://192.0.2.10/stream",
+            destination=f"tcp://127.0.0.1:{port}", include_audio=False, hevc_passthrough=True,
+        )
+        relay.hevc = True
+        relay.start()
+        try:
+            async with asyncio.timeout(2):
+                while relay._sinks["video1"].writer is None:
+                    await asyncio.sleep(0.01)
+            upstream.feed_data(
+                b"FLV\x01\x01\x00\x00\x00\x09\x00\x00\x00\x00"
+                + b"".join(
+                    aiport_flv.build_flv_tag(9, payload, timestamp, extended=False)
+                    for timestamp, payload in [
+                        (0, sequence), (0, metadata), (33, keyframe), (66, interframe),
+                    ]
+                )
+            )
+            async with asyncio.timeout(2):
+                while relay.last_stream_clock_ms != 66:
+                    await asyncio.sleep(0.01)
+            snapshot = await relay.snapshot_keyframe_flv()
+        finally:
+            await relay.stop()
+        wire = await asyncio.wait_for(received, 2)
+
+    assert [tag for tag in _standard_flv_tags(wire, extended=True) if tag[0] == 9] == [
+        (9, 33, bytes.fromhex("6801" "000340010c" "0003420101" "00034401c0")),
+        (9, 33, bytes.fromhex("1801000000" "00000003" "2601aa")),
+        (9, 66, bytes.fromhex("2801000000" "00000003" "0201bb")),
+    ]
+    assert snapshot is not None and _standard_flv_tags(snapshot) == [
+        (9, 33, sequence), (9, 33, keyframe),
+    ]
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires ffmpeg")
+async def test_ffmpeg_hevc_flv_translates_and_stays_decodable_locally(monkeypatch):
+    """FFmpeg's own HEVC FLV output translates, and the local copy still decodes."""
+    ffmpeg = shutil.which("ffmpeg")
+    assert ffmpeg is not None
+    gen = await asyncio.create_subprocess_exec(
+        ffmpeg, "-nostdin", "-loglevel", "error",
+        "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=10", "-frames:v", "12",
+        "-pix_fmt", "yuv420p", "-c:v", "libx265", "-x265-params", "log-level=none:keyint=6",
+        "-f", "flv", "pipe:1",
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        encoded, error = await asyncio.wait_for(gen.communicate(), 20)
+    finally:
+        await aiport_flv.terminate_process(gen)
+    if b"Unknown encoder" in error and b"libx265" in error:
+        pytest.skip("FFmpeg has no libx265 encoder")
+    assert gen.returncode == 0, error.decode()
+
+    video = [(ts, data) for kind, ts, data in _standard_flv_tags(encoded) if kind == 9]
+    assert aiport_flv.enhanced_hevc_packet_type(video[0][1]) == 0
+    _, length_size = aiport_flv.hevc_stock_sequence_header(video[0][1])
+    frames = [
+        aiport_flv.hevc_stock_media(data, length_size)
+        for _, data in video
+        if aiport_flv.enhanced_hevc_packet_type(data) in (1, 3)
+    ]
+    assert [keyframe for _, keyframe in frames].count(True) == 2
+    assert frames[0][0][:2] == b"\x18\x01"
+
+    upstream = asyncio.StreamReader()
+
+    async def fake_exec(*_args, **_kwargs):
+        stderr = asyncio.StreamReader()
+        stderr.feed_eof()
+        return SimpleNamespace(stdout=upstream, stderr=stderr, returncode=0)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    relay = aiport_flv.FlvStreamRelay(
+        ffmpeg_path="ffmpeg", device_id="CAM_HEVC", rtsp_url="rtsp://192.0.2.10/stream",
+        include_audio=False, hevc_passthrough=True,
+        local_consumers_wanted=lambda: True,
+    )
+    relay.hevc = True
+    local = relay.subscribe_local()
+    relay.start()
+    try:
+        upstream.feed_data(encoded)
+        async with asyncio.timeout(2):
+            while relay.last_stream_clock_ms != video[-1][0]:
+                await asyncio.sleep(0.01)
+        snapshot = await relay.snapshot_keyframe_flv()
+    finally:
+        local.close()
+        await relay.stop()
+    monkeypatch.undo()
+
+    assert snapshot is not None
+    dec = await asyncio.create_subprocess_exec(
+        ffmpeg, "-nostdin", "-v", "error", "-f", "flv", "-i", "pipe:0",
+        "-map", "0:v:0", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        jpegs, dec_err = await asyncio.wait_for(dec.communicate(snapshot), 10)
+    finally:
+        await aiport_flv.terminate_process(dec)
+    assert dec.returncode == 0 and jpegs.startswith(b"\xff\xd8"), dec_err.decode()
+
+
 async def test_onvif_stream_control_recreates_avc_incompatible_relay(tmp_path: Path, monkeypatch):
     """A fresh OnvifStreamControl with the same URL/audio retries AVC ingest after H.265 -> H.264."""
     cfg = Config(state_dir=tmp_path / "state")
@@ -3876,6 +4108,13 @@ def test_aiport_restream_tls_defaults_off_and_env_override(monkeypatch, tmp_path
     assert load_config().aiport.restream_tls is False
     monkeypatch.setenv("KEYSTONE_AIPORT_RESTREAM_TLS", "true")
     assert load_config().aiport.restream_tls is True
+
+
+def test_aiport_hevc_passthrough_defaults_off_and_env_override(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("KEYSTONE_STATE_DIR", str(tmp_path / "state"))
+    assert load_config().aiport.hevc_passthrough is False
+    monkeypatch.setenv("KEYSTONE_AIPORT_HEVC_PASSTHROUGH", "true")
+    assert load_config().aiport.hevc_passthrough is True
 
 
 async def test_aiport_accepts_launchd_socket(tmp_path, monkeypatch):

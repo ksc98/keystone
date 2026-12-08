@@ -69,6 +69,14 @@ _FLV_SCRIPT = 0x12
 _FLV_AVC_CODEC_TAG = 7
 _STRIPPED_AVC_NAL_TYPES = frozenset({6, 9})  # SEI and AUD
 _FLV_AVC_TAG_REJECTION = f"Tag [{_FLV_AVC_CODEC_TAG}][0][0][0] incompatible with output codec id"
+# FFmpeg's enhanced-FLV HEVC: header bit 0x80, frame type in bits 4-6, packet type in bits 0-3,
+# then the hvc1 FourCC.
+_FLV_ENHANCED_VIDEO = 0x80
+_FLV_HEVC_FOURCC = b"hvc1"
+_HEVC_PACKET_SEQUENCE_START = 0
+_HEVC_PACKET_CODED_FRAMES = 1  # with a 24-bit composition time
+_HEVC_PACKET_CODED_FRAMES_X = 3  # composition time zero, omitted
+_HEVC_PARAMETER_SET_TYPES = (32, 33, 34)  # VPS, SPS, PPS
 # The relay maps video first, so the optional audio output is 0:1.
 _AUDIO_OUTPUT_INIT_ERROR_RE = re.compile(
     r"^Error initializing output stream 0:1\b"
@@ -130,7 +138,7 @@ class _AudioHeaderError(Exception):
 
 
 class _TranscodeSwitch(Exception):
-    """Protect rejected the camera's codec; reconnect with a VA-API H.264 encode."""
+    """Protect rejected the camera's codec; reconnect with HEVC pass-through or a VA-API encode."""
 
 
 class _ClockProbeStartupError(Exception):
@@ -249,6 +257,75 @@ def normalize_avc_sequence_header(data: bytes) -> bytes:
         + struct.pack(">H", len(pps0))
         + pps0
     )
+
+
+def enhanced_hevc_packet_type(data: bytes) -> int | None:
+    """Return the packet type of an FFmpeg enhanced-FLV HEVC video payload, else None."""
+    if len(data) < 5 or not data[0] & _FLV_ENHANCED_VIDEO or data[1:5] != _FLV_HEVC_FOURCC:
+        return None
+    return data[0] & 0x0F
+
+
+def hevc_stock_sequence_header(data: bytes) -> tuple[bytes, int]:
+    """Convert FFmpeg's enhanced-FLV HEVC sequence start to the stock AI Port's.
+
+    The stock AI Port sends HEVC as FLV codec ID 8: a sequence header body of ``68 01``
+    followed by the VPS, SPS and PPS, each prefixed with its 16-bit length. Returns that
+    body and the NAL length size declared in the ``hvcC`` record.
+    """
+    hvcc = data[5:]
+    if len(hvcc) < 23 or hvcc[0] != 1:
+        raise ValueError("invalid hvcC record")
+    nal_length_size = (hvcc[21] & 0x03) + 1
+    found: dict[int, bytes] = {}
+    pos = 23
+    for _ in range(hvcc[22]):
+        if pos + 3 > len(hvcc):
+            raise ValueError("truncated hvcC array")
+        nal_type = hvcc[pos] & 0x3F
+        count = int.from_bytes(hvcc[pos + 1 : pos + 3], "big")
+        pos += 3
+        for _ in range(count):
+            if pos + 2 > len(hvcc):
+                raise ValueError("truncated hvcC NAL unit")
+            length = int.from_bytes(hvcc[pos : pos + 2], "big")
+            nal = hvcc[pos + 2 : pos + 2 + length]
+            if not length or len(nal) != length:
+                raise ValueError("truncated hvcC NAL unit")
+            pos += 2 + length
+            found.setdefault(nal_type, nal)
+    try:
+        parameter_sets = [found[t] for t in _HEVC_PARAMETER_SET_TYPES]
+    except KeyError as exc:
+        raise ValueError("hvcC lacks a VPS, SPS or PPS") from exc
+    body = b"\x68\x01" + b"".join(struct.pack(">H", len(ps)) + ps for ps in parameter_sets)
+    return body, nal_length_size
+
+
+def hevc_stock_media(data: bytes, nal_length_size: int) -> tuple[bytes, bool]:
+    """Convert an FFmpeg enhanced-FLV HEVC frame to the stock AI Port's codec ID 8 body.
+
+    The stock body is ``18`` (keyframe) or ``28`` (interframe), ``01``, a 24-bit composition
+    time, then the NAL units with 32-bit lengths. Returns the body and whether it is a keyframe.
+    """
+    packet_type = data[0] & 0x0F
+    keyframe = (data[0] >> 4) & 0x07 == 1
+    if packet_type == _HEVC_PACKET_CODED_FRAMES:
+        composition_time, payload = data[5:8], data[8:]
+    else:
+        composition_time, payload = b"\x00\x00\x00", data[5:]
+    if len(composition_time) != 3 or not payload:
+        raise ValueError("truncated HEVC frame")
+    parts = [b"\x18" if keyframe else b"\x28", b"\x01", composition_time]
+    pos = 0
+    while pos < len(payload):
+        length = int.from_bytes(payload[pos : pos + nal_length_size], "big")
+        nal = payload[pos + nal_length_size : pos + nal_length_size + length]
+        if not length or len(nal) != length:
+            raise ValueError("truncated HEVC NAL unit")
+        parts += (struct.pack(">I", length), nal)
+        pos += nal_length_size + length
+    return b"".join(parts), keyframe
 
 
 def strip_avc_aux_nalus(data: bytes, *, nal_length_size: int = 4) -> bytes | None:
@@ -490,11 +567,15 @@ class FlvStreamRelay:
         camera_clock: bool = False,
         local_consumers_wanted: Callable[[], bool] | None = None,
         vaapi_transcode: VaapiTranscode | None = None,
+        hevc_passthrough: bool = False,
         max_consecutive_failures: int = 0,
         on_unavailable: Callable[[], None] | None = None,
     ) -> None:
         self.ffmpeg_path = ffmpeg_path
         self._vaapi_transcode = vaapi_transcode
+        self._hevc_passthrough = hevc_passthrough
+        self.hevc = False  # Copying an HEVC source, tagged the way the stock AI Port sends it
+        self._hevc_verified = False  # True once a passed-through HEVC stream has reached Protect
         self.transcoding = False
         self._transcode_verified = False  # True once a re-encoded stream has reached Protect
         self.device_id = device_id
@@ -983,6 +1064,24 @@ class FlvStreamRelay:
                 if self._last_stderr:
                     detail = f"{detail} (ffmpeg: {self._last_stderr})"
                 self.last_error = redact_stream_urls(detail, stream_url=self.rtsp_url)
+                if self.hevc and not self._hevc_verified:
+                    # Pass-through has never worked here; fall back to the VA-API transcode,
+                    # or give up as for a plain H.265 rejection.
+                    LOG.warning(
+                        "FLV relay for %s: HEVC pass-through failed, falling back (%s)",
+                        self.device_id,
+                        self.last_error,
+                    )
+                    self.hevc = False
+                    if self._vaapi_transcode is not None:
+                        self.transcoding = True
+                        continue
+                    self.avc_incompatible = True
+                    self.last_error = (
+                        "Passing the HEVC stream through failed, and VA-API transcoding is "
+                        "unavailable. Set the camera's main stream encoding to H.264 "
+                        f"({self.last_error})"
+                    )
                 if self.transcoding and not self._transcode_verified:
                     # The VA-API encode has never worked here; give up as for a plain H.265
                     # rejection so analysis falls back to direct RTSP.
@@ -1178,11 +1277,10 @@ class FlvStreamRelay:
             args.extend(["-force_key_frames", "source"])
         else:
             args.extend(["-c:v", "copy"])
-        args.extend([
+        if not self.hevc:
             # Protect's relay needs legacy AVC tags even when FFmpeg can mux other codecs.
-            "-tag:v",
-            str(_FLV_AVC_CODEC_TAG),
-        ])
+            # HEVC is muxed as enhanced FLV and rewritten to the stock AI Port's tags below.
+            args.extend(["-tag:v", str(_FLV_AVC_CODEC_TAG)])
         if self._use_audio:
             args.extend(["-map", "0:a:0?", "-c:a", "aac", "-ar", "48000", "-ac", "1", "-b:a", "64k"])
         else:
@@ -1278,6 +1376,13 @@ class FlvStreamRelay:
                 # FFmpeg can close stdout before its startup error arrives on stderr.
                 await asyncio.wait({stderr_task}, timeout=_STDERR_DRAIN_TIMEOUT)
                 if _FLV_AVC_TAG_REJECTION in self._last_stderr:
+                    if self._hevc_passthrough and not self.hevc and not self.transcoding:
+                        self.hevc = True
+                        LOG.info(
+                            "FLV relay for %s: source is not H.264, passing HEVC through",
+                            self.device_id,
+                        )
+                        raise _TranscodeSwitch from exc
                     if self._vaapi_transcode is not None and not self.transcoding:
                         self.transcoding = True
                         LOG.info(
@@ -1307,6 +1412,7 @@ class FlvStreamRelay:
             cached_avc_seq: bytes | None = None
             cached_aac_seq: bytes | None = None
             avc_nal_length_size = 4
+            hevc_nal_length_size: int | None = None
             logged_nal_strip = False
             gop_tags: list[tuple[int, bytes]] = []
             gop_bytes = 0
@@ -1338,10 +1444,30 @@ class FlvStreamRelay:
                             )
                     continue
 
-                if tag_type == _FLV_VIDEO and data_size >= 2 and data[0] == 0x17 and data[1] == 0x00:
-                    if data_size >= 10 and data[5] == 0x01:
-                        avc_nal_length_size = (data[9] & 0x03) + 1
-                    cached_avc_seq = normalize_avc_sequence_header(data)
+                hevc_packet = (
+                    enhanced_hevc_packet_type(data)
+                    if self.hevc and tag_type == _FLV_VIDEO
+                    else None
+                )
+                if hevc_packet is not None and hevc_packet not in (
+                    _HEVC_PACKET_SEQUENCE_START,
+                    _HEVC_PACKET_CODED_FRAMES,
+                    _HEVC_PACKET_CODED_FRAMES_X,
+                ):
+                    continue  # Metadata packets have no stock equivalent.
+                if hevc_packet == _HEVC_PACKET_SEQUENCE_START or (
+                    tag_type == _FLV_VIDEO
+                    and hevc_packet is None
+                    and data_size >= 2
+                    and data[0] == 0x17
+                    and data[1] == 0x00
+                ):
+                    if hevc_packet is not None:
+                        cached_avc_seq, hevc_nal_length_size = hevc_stock_sequence_header(data)
+                    else:
+                        if data_size >= 10 and data[5] == 0x01:
+                            avc_nal_length_size = (data[9] & 0x03) + 1
+                        cached_avc_seq = normalize_avc_sequence_header(data)
                     if data != self._avc_sequence:
                         self._keyframe = None
                         self._keyframe_at = 0.0
@@ -1375,20 +1501,24 @@ class FlvStreamRelay:
                     continue
 
                 protect_data: bytes | None = data
-                if tag_type == _FLV_VIDEO:
+                is_keyframe = False
+                if hevc_packet is not None:
+                    if hevc_nal_length_size is None:
+                        continue  # No sequence start yet; Protect can't decode this frame.
+                    protect_data, is_keyframe = hevc_stock_media(data, hevc_nal_length_size)
+                elif tag_type == _FLV_VIDEO:
                     protect_data = strip_avc_aux_nalus(data, nal_length_size=avc_nal_length_size)
                     if protect_data is not data and not logged_nal_strip:
                         LOG.debug("Stripped H.264 AUD/SEI for %s", self.device_id)
                         logged_nal_strip = True
+                    is_keyframe = (
+                        data_size >= 2
+                        and data[0] == 0x17
+                        and data[1] == 0x01
+                        and protect_data is not None
+                    )
 
                 now_mono = time.monotonic()
-                is_keyframe = (
-                    tag_type == _FLV_VIDEO
-                    and data_size >= 2
-                    and data[0] == 0x17
-                    and data[1] == 0x01
-                    and protect_data is not None
-                )
                 std_wire = tag_hdr + body_and_prev
                 raw_wire = std_wire + build_extended_trailer(ts_ms)
                 wall_ms = int(time.time() * 1000) + self._clock_offset_ms()
@@ -1397,6 +1527,7 @@ class FlvStreamRelay:
                     if not self._stream_established and cached_avc_seq is not None and is_keyframe:
                         self._stream_established = True
                         self._transcode_verified |= self.transcoding
+                        self._hevc_verified |= self.hevc
                         if self._consecutive_failures > 0:
                             LOG.info(
                                 "FLV relay for %s (%s) recovered after %d failed attempt(s)",
