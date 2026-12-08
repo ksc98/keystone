@@ -98,6 +98,18 @@ httpRoute:
   hostnames: []
   annotations: {}
 
+# Cilium only: restrict pod-network egress to DNS and the model download hosts
+# (blocks onnxruntime's startup telemetry to Microsoft). Protect/LAN traffic on a
+# Multus interface is not affected.
+egressPolicy:
+  enabled: false
+  allowedFQDNs:
+    - huggingface.co
+    - "*.huggingface.co"
+    - "*.hf.co"
+    - github.com
+    - "*.githubusercontent.com"
+
 serviceMonitor:
   enabled: false
   interval: 30s
