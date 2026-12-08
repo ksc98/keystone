@@ -3130,6 +3130,10 @@ class AiPortService:
         if task is not None:
             task.cancel()
             await join_cancelled_task(task)
+        # Protect keeps an event open until its leave, which carries the snapshot and boxes.
+        leave = cam.tracker.flush_leave() if cam.tracker is not None else None
+        if leave is not None:
+            await self._emit_smart_event(cam, leave)
         snapshots = tuple(cam.snapshot_tasks)
         for snapshot in snapshots:
             snapshot.cancel()

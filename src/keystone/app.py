@@ -119,6 +119,7 @@ class KeystoneRuntime:
         self._web_runner: web.AppRunner | None = None
         self._camera_names_task: asyncio.Task[None] | None = None
         self._vision_prepare_task: asyncio.Task[None] | None = None
+        self._embedder_prepare_task: asyncio.Task[None] | None = None
         self._protect_camera_names: dict[str, str] = {}
         self._protect_camera_display_names: dict[str, str] = {}
 
@@ -408,8 +409,9 @@ class KeystoneRuntime:
                         self.config.controller.search_port,
                         exc,
                     )
-                # Warm up CLIP embedder in background or upfront so Find Anything answers immediately
-                await self.embedder.prepare()
+                # Load CLIP in the background: a first download takes minutes and loading the model
+                # takes seconds, and only searches and indexing need it (they wait for it).
+                self._embedder_prepare_task = asyncio.create_task(self._prepare_embedder())
 
         # Face models + gallery. Failures degrade to "no identities" instead of blocking captions.
         if self.faces is not None:
@@ -671,6 +673,13 @@ class KeystoneRuntime:
                 self.aiport.mac if self.aiport else "disabled",
             )
 
+    async def _prepare_embedder(self) -> None:
+        assert self.embedder is not None
+        try:
+            await self.embedder.prepare()
+        except Exception:
+            LOG.exception("CLIP model failed to load; the next search or indexing job retries it")
+
     async def stop(self) -> None:
         # Keep the service reachable if an await is interrupted and shutdown must be retried.
         self._stopping = True
@@ -694,6 +703,11 @@ class KeystoneRuntime:
             camera_names_task.cancel()
             await join_cancelled_task(camera_names_task)
             self._camera_names_task = None
+        embedder_prepare_task = getattr(self, "_embedder_prepare_task", None)
+        if embedder_prepare_task is not None:
+            embedder_prepare_task.cancel()
+            await join_cancelled_task(embedder_prepare_task)
+            self._embedder_prepare_task = None
         vision_prepare_task = getattr(self, "_vision_prepare_task", None)
         if vision_prepare_task is not None:
             # Cancelling the task can't stop its worker thread; signal the load first so it stops
