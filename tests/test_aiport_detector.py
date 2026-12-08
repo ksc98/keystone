@@ -1,5 +1,6 @@
 from dataclasses import replace
 from io import BytesIO
+from itertools import pairwise
 
 import numpy as np
 import pytest
@@ -68,6 +69,28 @@ def test_published_box_moves_at_detection_frame_cadence():
     (heartbeat,) = tracker.update([same_box], b"", wall_ms=1833, stream_ms=833)
     assert heartbeat["edgeType"] == "moving"
     assert heartbeat["descriptors"][0]["coord"] == list(person.box_1000)
+
+
+@pytest.mark.parametrize("sample_interval_ms", [200, 333, 1000])
+def test_box_stays_shown_until_its_next_update(sample_interval_ms):
+    tracker = SmartDetectTracker(
+        device_id="CAM", snapshots=SnapshotRingBuffer(), sample_interval_ms=sample_interval_ms,
+    )
+    person = _person(0.1)
+    updates = []
+    for frame in range(40):
+        if frame == 7:
+            continue  # The next analyzed frame comes a sample late.
+        t = 1000 + frame * sample_interval_ms
+        for payload in tracker.update([person], b"", wall_ms=t, stream_ms=t):
+            updates.append(payload["clockWall"])
+            assert payload["displayTimeoutMSec"] == tracker.display_timeout_ms
+    gaps = [later - earlier for earlier, later in pairwise(updates)]
+    assert len(gaps) >= 5
+    assert max(gaps) <= tracker.display_timeout_ms
+    # Five analyzed frames per second, the usual live setting, match stock AI Port tracks.
+    if sample_interval_ms == 200:
+        assert tracker.display_timeout_ms == 800
 
 
 @pytest.mark.parametrize("positions", [
